@@ -8,7 +8,30 @@
 #include "Rendering/ExponentialHeightFogData.h"
 #include "StylizedSkyWeatherData.generated.h"
 
+class USoundBase;
+class UNiagaraComponent;
 class UNiagaraSystem;
+
+USTRUCT(BlueprintType)
+struct STYLIZEDSKYSYSTEM_API FWeatherNiagaraSettings
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, EditAnywhere)
+	UNiagaraSystem* WeatherNiagaraSystem = nullptr;
+
+	UPROPERTY(BlueprintReadOnly, EditAnywhere)
+	TMap<FString, float> WeatherNiagaraOverrideFloat;
+
+	UPROPERTY(BlueprintReadOnly, EditAnywhere)
+	TMap<FString, int> WeatherNiagaraOverrideInt;
+
+	UPROPERTY(BlueprintReadOnly, EditAnywhere)
+	TMap<FString, FVector> WeatherNiagaraOverrideVector;
+
+	bool IsValid() const { return WeatherNiagaraSystem != nullptr; }
+	void ApplyNiagaraSettings(UNiagaraComponent* NiagaraComponent, const FWeatherNiagaraSettings* Previous = nullptr) const;
+};
 
 UCLASS(BlueprintType)
 class STYLIZEDSKYSYSTEM_API UStylizedSkyWeatherData : public UDataAsset
@@ -35,22 +58,33 @@ public:
 	FLinearColor LightColorMultiplier = FLinearColor::White;
 	
 	UPROPERTY(BlueprintReadOnly, EditAnywhere, Category = "Niagara")
-	UNiagaraSystem* WeatherNiagaraSystem = nullptr;
-
-	UPROPERTY(BlueprintReadOnly, EditAnywhere, Category = "Niagara")
-	TMap<FString, float> WeatherNiagaraOverrideFloat;
-
-	UPROPERTY(BlueprintReadOnly, EditAnywhere, Category = "Niagara")
-	TMap<FString, int> WeatherNiagaraOverrideInt;
+	FWeatherNiagaraSettings WeatherNiagaraSettings;
 	
 	UPROPERTY(BlueprintReadOnly, EditAnywhere, Category = "Niagara")
-	TMap<FString, FVector> WeatherNiagaraOverrideVector;
+	TArray<FWeatherNiagaraSettings> AdditionalWeatherNiagaraSettings;
 
 	UPROPERTY(BlueprintReadOnly, EditAnywhere, Category = "Sound")
 	USoundBase* WeatherSound = nullptr;
 	
-	UPROPERTY(BlueprintReadOnly, EditAnywhere, Category = "Time")
+	UPROPERTY(BlueprintReadOnly, EditAnywhere, Category = "Sound")
+	TArray<USoundBase*> AdditionalWeatherSounds;
+
+	UPROPERTY(BlueprintReadOnly, EditAnywhere, Category = "Time", meta=(ClampMin="0"))
 	float FadeTime = 5.0f;
 
-	float GetFadeAlphaSpeed() const { return 1 / FadeTime; }
+	// A zero duration is an instant transition.
+	float GetFadeAlphaSpeed() const { return FadeTime > 0.0f ? 1.0f / FadeTime : 0.0f; }
+
+	virtual void PostLoad() override;
+
+private:
+	// Read pre-struct presets, including assets that have never been resaved.
+	UPROPERTY()
+	UNiagaraSystem* WeatherNiagaraSystem_DEPRECATED = nullptr;
+	UPROPERTY()
+	TMap<FString, float> WeatherNiagaraOverrideFloat_DEPRECATED;
+	UPROPERTY()
+	TMap<FString, int> WeatherNiagaraOverrideInt_DEPRECATED;
+	UPROPERTY()
+	TMap<FString, FVector> WeatherNiagaraOverrideVector_DEPRECATED;
 };

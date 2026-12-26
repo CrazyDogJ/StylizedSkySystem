@@ -5,11 +5,12 @@
 #include "GameFramework/Actor.h"
 #include "Interfaces/Interface_PostProcessVolume.h"
 #include "Rendering/ExponentialHeightFogData.h"
+#include "StylizedSkyWeatherData.h"
 #include "StylizedSkyActor.generated.h"
 
+class UAudioComponent;
 class UIndoorDetectionComponent;
 class UNiagaraComponent;
-class UStylizedSkyWeatherData;
 class UPostProcessComponent;
 class UExponentialHeightFogComponent;
 class UVolumetricCloudComponent;
@@ -37,7 +38,7 @@ struct FTimeTriggerTask
 
 	void Trigger() const
 	{
-		for (const auto Itr : TriggerEvents)
+		for (const auto& Itr : TriggerEvents)
 		{
 			// ReSharper disable once CppExpressionWithoutSideEffects
 			Itr.ExecuteIfBound(TriggerTime);
@@ -51,13 +52,13 @@ struct FMoonPhaseData
 	GENERATED_BODY()
 
 	UPROPERTY(BlueprintReadOnly, VisibleAnywhere)
-	float Phase;        // 0~1
+	float Phase = 0.0f;        // 0~1
 
 	UPROPERTY(BlueprintReadOnly, VisibleAnywhere)
-	float Illumination; // 0~1 (亮面比例)
+	float Illumination = 0.0f; // 0~1 (亮面比例)
 
 	UPROPERTY(BlueprintReadOnly, VisibleAnywhere)
-	float Angle;        // -1~1 (左右方向)
+	float Angle = 0.0f;        // -1~1 (左右方向)
 };
 
 UCLASS(Blueprintable)
@@ -261,10 +262,34 @@ private:
 
 	void UpdatePostProcess() const;
 	
-	void UpdateNiagaraAsset(const bool ClearAsset = false) const;
+	void RefreshWeatherEffects(bool bImmediate = false);
+	void UpdateAudioAsset(bool bImmediate);
+	void ClearAdditionalWeatherEffects();
+	float GetWeatherFadeTime() const;
 
-	void UpdateAudioAsset(const bool ClearAsset = false) const;
-	
+	UFUNCTION()
+	void HandleIndoorAlphaChanged(float NewAlpha);
+
+	UPROPERTY(Transient, DuplicateTransient)
+	FWeatherNiagaraSettings AppliedPrimaryNiagaraSettings;
+
+	UPROPERTY(Transient, DuplicateTransient)
+	TArray<TObjectPtr<UNiagaraComponent>> AdditionalWeatherNiagaraComponents;
+
+	UPROPERTY(Transient, DuplicateTransient)
+	TArray<TObjectPtr<UAudioComponent>> AdditionalWeatherAudioComponents;
+
+	// Outgoing sounds destroy themselves at the end of their fade.
+	TArray<TWeakObjectPtr<UAudioComponent>> FadingWeatherAudioComponents;
+
+	// Keep authored values for lights without time-of-day curves. Capture before gameplay weather is applied.
+	struct FLightBaseline
+	{
+		float Intensity;
+		FLinearColor Color;
+	};
+	TOptional<FLightBaseline> SunBaseline, MoonBaseline, SkyBaseline;
+
 	UFUNCTION(BlueprintCallable)
 	void SetWeatherPreset(UStylizedSkyWeatherData* InWeatherData);
 
@@ -279,9 +304,9 @@ private:
 	void GetPreviousFogSettings(FExponentialHeightFogData& OutData, FLinearColor& InscatteringLuminance) const;
 	void GetCurrentFogSettings(FExponentialHeightFogData& OutData, FLinearColor& InscatteringLuminance) const;
 
-	void GetPreviousLightSettings(float& DensityMultiplier, FLinearColor& ColorMultiplier) const;
-	void GetCurrentLightSettings(float& DensityMultiplier, FLinearColor& ColorMultiplier) const;
-	
+	float GetWeatherLightMultiplier() const;
+	FLinearColor GetWeatherLightColor() const;
+
 #if WITH_EDITOR
 	static bool GetLevelViewportCameraInfo(FVector& CameraLocation, FRotator& CameraRotation);
 #endif

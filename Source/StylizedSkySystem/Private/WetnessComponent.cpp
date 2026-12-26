@@ -75,8 +75,19 @@ void UWetnessComponent::CeilingTrace()
 		return;
 	}
 
-	const auto Origin = GetOwner()->GetActorLocation();
-	const auto End = Origin + FVector(0, 0, WetnessTraceDistance);
+	const auto OwnerLocation = GetOwner()->GetActorLocation();
+	FVector Origin;
+	FVector End;
+	if (bUseWorldCloudHeight)
+	{
+		Origin = FVector(OwnerLocation.X, OwnerLocation.Y, WorldCloudHeight);
+		End = OwnerLocation;
+	}
+	else
+	{
+		Origin = OwnerLocation;
+		End = OwnerLocation + FVector(0, 0, WetnessTraceDistance);
+	}
 	
 	FCollisionQueryParams QParams(SCENE_QUERY_STAT(WetnessComponent), false);
 	QParams.AddIgnoredActor(GetOwner());

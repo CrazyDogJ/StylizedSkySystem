@@ -1,6 +1,7 @@
 ﻿
 #include "StylizedSkyActor.h"
 
+#include "Algo/BinarySearch.h"
 #include "IndoorDetectionComponent.h"
 #include "StylizedSkySubsystem.h"
 #include "StylizedSkyWeatherData.h"
@@ -14,10 +15,37 @@
 #include "Components/VolumetricCloudComponent.h"
 #include "Curves/CurveLinearColor.h"
 #include "Kismet/KismetMaterialLibrary.h"
+#include "Materials/MaterialInstanceDynamic.h"
 #include "Net/UnrealNetwork.h"
 #if WITH_EDITOR
 #include "LevelEditorViewport.h"
 #endif
+
+namespace
+{
+template<typename T>
+T* CreateWeatherComponent(AActor* Owner, USceneComponent* Parent)
+{
+	T* Component = NewObject<T>(Owner, NAME_None, RF_Transient | RF_DuplicateTransient | RF_TextExportTransient);
+	Component->bAutoActivate = false;
+	Component->SetupAttachment(Parent);
+	Component->RegisterComponent();
+	return Component;
+}
+
+template<typename T>
+void DestroyWeatherComponents(TArray<T>& Components)
+{
+	for (const auto& Entry : Components)
+	{
+		if (auto* Component = Entry.Get(); IsValid(Component))
+		{
+			Component->DestroyComponent();
+		}
+	}
+	Components.Reset();
+}
+}
 
 AStylizedSkyActor::AStylizedSkyActor(const FObjectInitializer& ObjectInitializer)
 {
@@ -34,10 +62,9 @@ AStylizedSkyActor::AStylizedSkyActor(const FObjectInitializer& ObjectInitializer
 
 	IndoorDetectionComponent = CreateDefaultSubobject<UIndoorDetectionComponent>(TEXT("IndoorDetection"));
 	IndoorDetectionComponent->ScanInterval = 1.0f;
-	IndoorDetectionComponent->OnIndoorAlphaChanged.AddUniqueDynamic(this, &ThisClass::OnIndoorAlphaChanged);
-	
-	DirectionalLight_Sun->SetForwardShadingPriority(0);
-	DirectionalLight_Moon->SetForwardShadingPriority(1);
+
+	DirectionalLight_Sun->SetForwardShadingPriority(1);
+	DirectionalLight_Moon->SetForwardShadingPriority(0);
 
 	DirectionalLight_Sun->SetAtmosphereSunLightIndex(0);
 	DirectionalLight_Moon->SetAtmosphereSunLightIndex(1);
@@ -50,6 +77,7 @@ AStylizedSkyActor::AStylizedSkyActor(const FObjectInitializer& ObjectInitializer
 	
 	PrimaryActorTick.bCanEverTick = true;
 	bReplicates = true;
+	bAlwaysRelevant = true;
 #if WITH_EDITOR
 	bIsSpatiallyLoaded = false;
 #endif
@@ -64,14 +92,29 @@ void AStylizedSkyActor::OnConstruction(const FTransform& Transform)
 	UpdateSkyLight();
 	ConstructCloud();
 	PostProcessComponent->Settings = DefaultPostProcessSettings;
-	WeatherAlpha = 0.0f;
-	UpdateNiagaraAsset(true);
-	UpdateAudioAsset(true);
+	if (!GetWorld()->IsGameWorld())
+	{
+		RefreshWeatherEffects(true);
+	}
 }
 
 void AStylizedSkyActor::BeginPlay()
 {
+	if (!SunBaseline.IsSet())
+	{
+		SunBaseline = FLightBaseline{DirectionalLight_Sun->Intensity, DirectionalLight_Sun->GetLightColor()};
+		MoonBaseline = FLightBaseline{DirectionalLight_Moon->Intensity, DirectionalLight_Moon->GetLightColor()};
+		SkyBaseline = FLightBaseline{GlobalSkyLight->Intensity, GlobalSkyLight->GetLightColor()};
+	}
 	IndoorDetectionComponent->PrimitiveComponent = GetAudioComponent();
+	// Older Blueprint classes may have serialized the original constructor binding.
+	IndoorDetectionComponent->OnIndoorAlphaChanged.RemoveDynamic(this, &ThisClass::OnIndoorAlphaChanged);
+	IndoorDetectionComponent->OnIndoorAlphaChanged.AddUniqueDynamic(this, &ThisClass::HandleIndoorAlphaChanged);
+	if (!CloudMaterialInstance && CloudMaterial)
+	{
+		ConstructCloud();
+	}
+	RefreshWeatherEffects();
 	
 	Super::BeginPlay();
 
@@ -83,12 +126,13 @@ void AStylizedSkyActor::BeginPlay()
 
 void AStylizedSkyActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
-	Super::EndPlay(EndPlayReason);
-
-	if (const auto Subsystem = GetWorld()->GetSubsystem<UStylizedSkySubsystem>())
+	IndoorDetectionComponent->OnIndoorAlphaChanged.RemoveDynamic(this, &ThisClass::HandleIndoorAlphaChanged);
+	ClearAdditionalWeatherEffects();
+	if (auto* Subsystem = GetWorld()->GetSubsystem<UStylizedSkySubsystem>(); Subsystem && Subsystem->SkyActor == this)
 	{
 		Subsystem->SkyActor = nullptr;
 	}
+	Super::EndPlay(EndPlayReason);
 }
 
 void AStylizedSkyActor::Tick(float DeltaSeconds)
@@ -96,17 +140,21 @@ void AStylizedSkyActor::Tick(float DeltaSeconds)
 	Super::Tick(DeltaSeconds);
 
 	UpdateDayTime(DeltaSeconds);
+	UpdateWeather(DeltaSeconds);
 	UpdateSunMoon();
 	UpdateSkyLight();
 	UpdatePostProcess();
-	UpdateWeather(DeltaSeconds);
 }
 
 void AStylizedSkyActor::GetLifetimeReplicatedProps(TArray<class FLifetimeProperty>& OutLifetimeProps) const
 {
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
 
-	DOREPLIFETIME(AStylizedSkyActor, RawDayTime)
+	DOREPLIFETIME(AStylizedSkyActor, RawDayTime);
+	DOREPLIFETIME(AStylizedSkyActor, Day);
+	DOREPLIFETIME(AStylizedSkyActor, PreviousWeatherPreset);
+	DOREPLIFETIME(AStylizedSkyActor, WeatherPreset);
+	DOREPLIFETIME(AStylizedSkyActor, WeatherAlpha);
 }
 
 UNiagaraComponent* AStylizedSkyActor::GetNiagaraComponent_Implementation() const
@@ -127,52 +175,54 @@ void AStylizedSkyActor::ConstructCloud()
 
 void AStylizedSkyActor::ProcessEvents(const float OldTime, const float NewTime)
 {
-	if (TimeTriggerTasks.IsValidIndex(TimeTriggerIndex))
+	TimeTriggerIndex = Algo::UpperBoundBy(TimeTriggerTasks, OldTime, &FTimeTriggerTask::TriggerTime);
+	while (TimeTriggerTasks.IsValidIndex(TimeTriggerIndex) && TimeTriggerTasks[TimeTriggerIndex].TriggerTime <= NewTime)
 	{
-		const auto TriggerTime = TimeTriggerTasks[TimeTriggerIndex].TriggerTime;
-		if (OldTime < TriggerTime && TriggerTime <= NewTime)
-		{
-			TimeTriggerTasks[TimeTriggerIndex].Trigger();
-			TimeTriggerIndex++;
-		}
+		// A Blueprint callback can register or remove tasks, including its own task.
+		const FTimeTriggerTask Task = TimeTriggerTasks[TimeTriggerIndex];
+		Task.Trigger();
+		TimeTriggerIndex = Algo::UpperBoundBy(TimeTriggerTasks, Task.TriggerTime, &FTimeTriggerTask::TriggerTime);
 	}
 }
 
 void AStylizedSkyActor::UpdateDayTime(float DeltaSeconds)
 {
-	// Loop day time float
-	const float OldDayTime = RawDayTime;
-	float DayTimeCopy = RawDayTime;
-	const float GameDayTimeSeconds = DeltaSeconds * TimeFlowSpeed;
-	DayTimeCopy += GameDayTimeSeconds;
-	if (RawDayTime >= DAY_MAX_TIME)
+	float OldTime = RawDayTime;
+	double NewTime = OldTime + static_cast<double>(DeltaSeconds) * TimeFlowSpeed;
+	if (NewTime < OldTime || TimeTriggerTasks.IsEmpty())
 	{
-		// Reset daytime and trigger index.
-		RawDayTime = DayTimeCopy - DAY_MAX_TIME;
-		Day += 1;
-		TimeTriggerIndex = 0;
-	}
-	else
-	{
-		RawDayTime = DayTimeCopy;
+		const int32 DaysCrossed = FMath::FloorToInt(NewTime / DAY_MAX_TIME);
+		NewTime -= static_cast<double>(DaysCrossed) * DAY_MAX_TIME;
+		Day += DaysCrossed;
+		RawDayTime = NewTime;
+		TimeTriggerIndex = Algo::UpperBoundBy(TimeTriggerTasks, RawDayTime, &FTimeTriggerTask::TriggerTime);
+		return;
 	}
 
-	// Process time trigger event.
-	ProcessEvents(OldDayTime, DayTimeCopy);
+	while (NewTime >= DAY_MAX_TIME)
+	{
+		RawDayTime = DAY_MAX_TIME;
+		ProcessEvents(OldTime, RawDayTime);
+		++Day;
+		NewTime -= DAY_MAX_TIME;
+		OldTime = -1.0f; // Include triggers at midnight on the new day.
+	}
+	RawDayTime = NewTime;
+	ProcessEvents(OldTime, RawDayTime);
 }
 
 void AStylizedSkyActor::UpdateSkyLight() const
 {
 	const float NormalizedDayTime = RawDayTime / DAY_MAX_TIME;
-	if (SkyLightColorCurve)
+	if (SkyLightColorCurve || SkyBaseline.IsSet())
 	{
-		const auto Color = SkyLightColorCurve->GetLinearColorValue(NormalizedDayTime);
-		GlobalSkyLight->SetLightColor(Color);
+		const auto Color = SkyLightColorCurve ? SkyLightColorCurve->GetLinearColorValue(NormalizedDayTime) : SkyBaseline->Color;
+		GlobalSkyLight->SetLightColor(Color * GetWeatherLightColor());
 	}
-	if (SkyLightDensityCurve)
+	if (SkyLightDensityCurve || SkyBaseline.IsSet())
 	{
-		const auto Density = SkyLightDensityCurve->GetFloatValue(NormalizedDayTime);
-		GlobalSkyLight->SetIntensity(Density);
+		const float Density = SkyLightDensityCurve ? SkyLightDensityCurve->GetFloatValue(NormalizedDayTime) : SkyBaseline->Intensity;
+		GlobalSkyLight->SetIntensity(Density * GetWeatherLightMultiplier());
 	}
 }
 
@@ -187,16 +237,16 @@ void AStylizedSkyActor::UpdateSunMoonAngle() const
 	// Priority
 	if (DirectionalLight_Sun->GetComponentRotation().Pitch <= 0.f)
 	{
-		DirectionalLight_Sun->SetForwardShadingPriority(0);
-		DirectionalLight_Moon->SetForwardShadingPriority(1);
+		DirectionalLight_Sun->SetForwardShadingPriority(1);
+		DirectionalLight_Moon->SetForwardShadingPriority(0);
 
 		DirectionalLight_Sun->SetAtmosphereSunLightIndex(0);
 		DirectionalLight_Moon->SetAtmosphereSunLightIndex(1);
 	}
 	else
 	{
-		DirectionalLight_Sun->SetForwardShadingPriority(1);
-		DirectionalLight_Moon->SetForwardShadingPriority(0);
+		DirectionalLight_Sun->SetForwardShadingPriority(0);
+		DirectionalLight_Moon->SetForwardShadingPriority(1);
 
 		DirectionalLight_Sun->SetAtmosphereSunLightIndex(1);
 		DirectionalLight_Moon->SetAtmosphereSunLightIndex(0);
@@ -206,14 +256,16 @@ void AStylizedSkyActor::UpdateSunMoonAngle() const
 void AStylizedSkyActor::UpdateSunMoonVisual() const
 {
 	const float NormalizedDayTime = RawDayTime / DAY_MAX_TIME;
-	if (SunLightColorCurve)
+	if (SunLightColorCurve || SunBaseline.IsSet())
 	{
-		DirectionalLight_Sun->SetLightColor(SunLightColorCurve->GetLinearColorValue(NormalizedDayTime));
+		const FLinearColor Color = SunLightColorCurve ? SunLightColorCurve->GetLinearColorValue(NormalizedDayTime) : SunBaseline->Color;
+		DirectionalLight_Sun->SetLightColor(Color * GetWeatherLightColor());
 	}
-	
-	if (MoonLightColorCurve)
+
+	if (MoonLightColorCurve || MoonBaseline.IsSet())
 	{
-		DirectionalLight_Moon->SetLightColor(MoonLightColorCurve->GetLinearColorValue(NormalizedDayTime));
+		const FLinearColor Color = MoonLightColorCurve ? MoonLightColorCurve->GetLinearColorValue(NormalizedDayTime) : MoonBaseline->Color;
+		DirectionalLight_Moon->SetLightColor(Color * GetWeatherLightColor());
 	}
 
 	if (SunLightDensityCurve)
@@ -221,7 +273,7 @@ void AStylizedSkyActor::UpdateSunMoonVisual() const
 		if (DirectionalLight_Sun->GetComponentRotation().Pitch <= 0.0f)
 		{
 			DirectionalLight_Sun->SetVisibility(true);
-			DirectionalLight_Sun->SetIntensity(GetSunIntensity(NormalizedDayTime));
+			DirectionalLight_Sun->SetIntensity(GetSunIntensity(NormalizedDayTime) * GetWeatherLightMultiplier());
 			DirectionalLight_Sun->SetCastShadows(true);
 		}
 		else
@@ -231,13 +283,17 @@ void AStylizedSkyActor::UpdateSunMoonVisual() const
 			DirectionalLight_Sun->SetCastShadows(false);
 		}
 	}
+	else if (SunBaseline.IsSet())
+	{
+		DirectionalLight_Sun->SetIntensity(GetSunIntensity(NormalizedDayTime) * GetWeatherLightMultiplier());
+	}
 
 	if (MoonLightDensityCurve)
 	{
 		if (DirectionalLight_Moon->GetComponentRotation().Pitch < 0.0f)
 		{
 			DirectionalLight_Moon->SetVisibility(true);
-			DirectionalLight_Moon->SetIntensity(GetMoonIntensity(NormalizedDayTime));
+			DirectionalLight_Moon->SetIntensity(GetMoonIntensity(NormalizedDayTime) * GetWeatherLightMultiplier());
 			DirectionalLight_Moon->SetCastShadows(true);
 		}
 		else
@@ -246,6 +302,10 @@ void AStylizedSkyActor::UpdateSunMoonVisual() const
 			DirectionalLight_Moon->SetVisibility(false);
 			DirectionalLight_Moon->SetCastShadows(false);
 		}
+	}
+	else if (MoonBaseline.IsSet())
+	{
+		DirectionalLight_Moon->SetIntensity(GetMoonIntensity(NormalizedDayTime) * GetWeatherLightMultiplier());
 	}
 
 	if (SunLightTemperature)
@@ -271,77 +331,182 @@ void AStylizedSkyActor::UpdatePostProcess() const
 	PostProcessComponent->Settings = DefaultPostProcessSettings;
 }
 
-void AStylizedSkyActor::UpdateNiagaraAsset(const bool ClearAsset) const
+void AStylizedSkyActor::RefreshWeatherEffects(bool bImmediate)
 {
-	if (const auto NiagaraComp = GetNiagaraComponent())
+	if (GetNetMode() == NM_DedicatedServer)
 	{
-		if (WeatherPreset && WeatherPreset->WeatherNiagaraSystem)
+		return;
+	}
+
+	if (bImmediate)
+	{
+		ClearAdditionalWeatherEffects();
+	}
+	else
+	{
+		DestroyWeatherComponents(AdditionalWeatherNiagaraComponents);
+	}
+	UNiagaraComponent* Primary = GetNiagaraComponent();
+	if (Primary)
+	{
+		if (WeatherPreset && WeatherPreset->WeatherNiagaraSettings.IsValid())
 		{
-			NiagaraComp->SetAsset(WeatherPreset->WeatherNiagaraSystem);
-			NiagaraComp->Activate(true);
+			WeatherPreset->WeatherNiagaraSettings.ApplyNiagaraSettings(Primary, &AppliedPrimaryNiagaraSettings);
+			AppliedPrimaryNiagaraSettings = WeatherPreset->WeatherNiagaraSettings;
 		}
 		else
 		{
-			NiagaraComp->Deactivate();
-			if (ClearAsset)
+			Primary->Deactivate();
+			if (bImmediate)
 			{
-				NiagaraComp->SetAsset(nullptr);
+				Primary->SetAsset(nullptr);
+				AppliedPrimaryNiagaraSettings = {};
+			}
+		}
+	}
+
+	if (WeatherPreset)
+	{
+		USceneComponent* Parent = Primary ? Primary : GetRootComponent();
+		for (const FWeatherNiagaraSettings& Settings : WeatherPreset->AdditionalWeatherNiagaraSettings)
+		{
+			if (Settings.IsValid())
+			{
+				UNiagaraComponent* Component = CreateWeatherComponent<UNiagaraComponent>(this, Parent);
+				AdditionalWeatherNiagaraComponents.Add(Component);
+				Settings.ApplyNiagaraSettings(Component);
+			}
+		}
+	}
+	UpdateAudioAsset(bImmediate);
+}
+
+float AStylizedSkyActor::GetWeatherFadeTime() const
+{
+	const auto* Preset = WeatherPreset ? WeatherPreset : PreviousWeatherPreset;
+	return Preset ? FMath::Max(0.0f, Preset->FadeTime) : 0.0f;
+}
+
+void AStylizedSkyActor::UpdateAudioAsset(bool bImmediate)
+{
+	const float FadeTime = bImmediate ? 0.0f : GetWeatherFadeTime();
+	UAudioComponent* Primary = GetAudioComponent();
+	if (Primary)
+	{
+		USoundBase* Sound = WeatherPreset ? WeatherPreset->WeatherSound : nullptr;
+		if (Sound)
+		{
+			if (Primary->Sound != Sound || !Primary->IsPlaying() || Primary->GetPlayState() == EAudioComponentPlayState::FadingOut)
+			{
+				Primary->Stop();
+				Primary->SetSound(Sound);
+				Primary->FadeIn(FadeTime);
+			}
+		}
+		else if (FadeTime > 0.0f)
+		{
+			Primary->FadeOut(FadeTime, 0.0f);
+		}
+		else
+		{
+			Primary->Stop();
+			Primary->SetSound(nullptr);
+		}
+	}
+
+	// Match by sound so a loop common to both presets keeps its playback position.
+	auto Outgoing = MoveTemp(AdditionalWeatherAudioComponents);
+	if (WeatherPreset)
+	{
+		USceneComponent* Parent = Primary ? Primary : GetRootComponent();
+		for (USoundBase* Sound : WeatherPreset->AdditionalWeatherSounds)
+		{
+			if (!Sound)
+			{
+				continue;
+			}
+			const int32 Index = Outgoing.IndexOfByPredicate([Sound](const auto& Entry)
+			{
+				return IsValid(Entry.Get()) && Entry->Sound == Sound;
+			});
+			if (Index != INDEX_NONE)
+			{
+				UAudioComponent* Shared = Outgoing[Index];
+				if (!Shared->IsPlaying())
+				{
+					Shared->FadeIn(FadeTime);
+				}
+				AdditionalWeatherAudioComponents.Add(Shared);
+				Outgoing.RemoveAtSwap(Index);
+				continue;
+			}
+			UAudioComponent* Component = CreateWeatherComponent<UAudioComponent>(this, Parent);
+			Component->bStopWhenOwnerDestroyed = true;
+			Component->SetVolumeMultiplier(Primary ? Primary->VolumeMultiplier : FMath::Clamp(1.0f - IndoorDetectionComponent->IndoorAlpha, 0.2f, 1.0f));
+			Component->SetSound(Sound);
+			AdditionalWeatherAudioComponents.Add(Component);
+			Component->FadeIn(FadeTime);
+		}
+	}
+
+	FadingWeatherAudioComponents.RemoveAll([](const auto& Entry) { return !Entry.IsValid(); });
+	for (UAudioComponent* Component : Outgoing)
+	{
+		if (IsValid(Component))
+		{
+			if (FadeTime > 0.0f && Component->IsPlaying())
+			{
+				Component->bAutoDestroy = true;
+				FadingWeatherAudioComponents.Add(Component);
+				Component->FadeOut(FadeTime, 0.0f);
+			}
+			else
+			{
+				Component->DestroyComponent();
 			}
 		}
 	}
 }
 
-void AStylizedSkyActor::UpdateAudioAsset(const bool ClearAsset) const
+void AStylizedSkyActor::ClearAdditionalWeatherEffects()
 {
-	if (const auto AudioComp = GetAudioComponent())
-	{
-		if (WeatherPreset)
-		{
-			AudioComp->SetSound(WeatherPreset->WeatherSound);
-			AudioComp->FadeIn(WeatherPreset->FadeTime);
-		}
-		else if (PreviousWeatherPreset)
-		{
-			AudioComp->FadeOut(PreviousWeatherPreset->FadeTime, 0.0f);
-		}
-		else
-		{
-			AudioComp->FadeOut(5.0f, 0.0f);
-			if (ClearAsset)
-			{
-				AudioComp->SetSound(nullptr);
-			}
-		}
-	}
+	DestroyWeatherComponents(AdditionalWeatherNiagaraComponents);
+	DestroyWeatherComponents(AdditionalWeatherAudioComponents);
+	DestroyWeatherComponents(FadingWeatherAudioComponents);
 }
 
 void AStylizedSkyActor::SetWeatherPreset(UStylizedSkyWeatherData* InWeatherData)
 {
+	if (GetWorld() && GetWorld()->IsGameWorld() && !HasAuthority())
+	{
+		return;
+	}
 	if (WeatherPreset != InWeatherData)
 	{
 		PreviousWeatherPreset = WeatherPreset;
 		WeatherPreset = InWeatherData;
-		WeatherAlpha = 0.0f;
-		UpdateNiagaraAsset();
-		UpdateAudioAsset();
+		WeatherAlpha = GetWeatherFadeTime() > 0.0f ? 0.0f : 1.0f;
+		OnRep_WeatherPreset();
 	}
 }
 
 void AStylizedSkyActor::OnRep_WeatherPreset()
 {
-	UpdateNiagaraAsset();
-	UpdateAudioAsset();
+	if (HasActorBegunPlay() || IsActorBeginningPlay() || (GetWorld() && !GetWorld()->IsGameWorld()))
+	{
+		RefreshWeatherEffects();
+	}
 }
 
 void AStylizedSkyActor::UpdateWeather(float DeltaTime)
 {
-	const auto Delta = DeltaTime * (WeatherPreset ? WeatherPreset->GetFadeAlphaSpeed() : 1.0f / 5.0f);
-	WeatherAlpha = FMath::Clamp(WeatherAlpha + Delta, 0.0f, 1.0f);
+	const float FadeTime = GetWeatherFadeTime();
+	WeatherAlpha = FadeTime > 0.0f ? FMath::Clamp(WeatherAlpha + DeltaTime / FadeTime, 0.0f, 1.0f) : 1.0f;
 
-	// TODO : Interp Niagara Params for interp visual.
-	
-	// Interp cloud
-	CloudMaterialInstance->K2_InterpolateMaterialInstanceParams(GetPreviousCloudMaterialInstance(), GetCurrentCloudMaterialInstance(), WeatherAlpha);
+	if (CloudMaterialInstance)
+	{
+		CloudMaterialInstance->K2_InterpolateMaterialInstanceParams(GetPreviousCloudMaterialInstance(), GetCurrentCloudMaterialInstance(), WeatherAlpha);
+	}
 
 	// Interp fog
 	FExponentialHeightFogData PrevFogData;
@@ -354,31 +519,16 @@ void AStylizedSkyActor::UpdateWeather(float DeltaTime)
 	ExponentialHeightFog->SetSecondFogHeightFalloff(FMath::Lerp(PrevFogData.FogHeightFalloff, FogData.FogHeightFalloff, WeatherAlpha));
 	ExponentialHeightFog->SetSecondFogHeightOffset(FMath::Lerp(PrevFogData.FogHeightOffset, FogData.FogHeightOffset, WeatherAlpha));
 	ExponentialHeightFog->SetFogInscatteringColor(FMath::Lerp(PrevFogColor, FogColor, WeatherAlpha));
-
-	// Interp light
-	const float NormalizedDayTime = RawDayTime / DAY_MAX_TIME;
-	float PrevDensity;
-	FLinearColor PrevColor;
-	GetPreviousLightSettings(PrevDensity, PrevColor);
-	float Density;
-	FLinearColor Color;
-	GetCurrentLightSettings(Density, Color);
-	const float SunIntensity = GetSunIntensity(NormalizedDayTime);
-	const float MoonIntensity = GetMoonIntensity(NormalizedDayTime);
-	const float SkylightIntensity = SkyLightDensityCurve->GetFloatValue(NormalizedDayTime);
-	DirectionalLight_Sun->SetIntensity(FMath::Lerp(SunIntensity * PrevDensity, SunIntensity * Density, WeatherAlpha));
-	DirectionalLight_Moon->SetIntensity(FMath::Lerp(MoonIntensity * PrevDensity, MoonIntensity * Density, WeatherAlpha));
-	GlobalSkyLight->SetIntensity(FMath::Lerp(SkylightIntensity * PrevDensity, SkylightIntensity * Density, WeatherAlpha));
 }
 
 UMaterialInstance* AStylizedSkyActor::GetPreviousCloudMaterialInstance() const
 {
-	return PreviousWeatherPreset ? PreviousWeatherPreset->WeatherCloudMaterialInstance : CloudMaterial;
+	return PreviousWeatherPreset && PreviousWeatherPreset->WeatherCloudMaterialInstance ? PreviousWeatherPreset->WeatherCloudMaterialInstance : CloudMaterial;
 }
 
 UMaterialInstance* AStylizedSkyActor::GetCurrentCloudMaterialInstance() const
 {
-	return WeatherPreset ? WeatherPreset->WeatherCloudMaterialInstance : CloudMaterial;
+	return WeatherPreset && WeatherPreset->WeatherCloudMaterialInstance ? WeatherPreset->WeatherCloudMaterialInstance : CloudMaterial;
 }
 
 void AStylizedSkyActor::GetPreviousFogSettings(FExponentialHeightFogData& OutData,
@@ -401,16 +551,16 @@ void AStylizedSkyActor::GetCurrentFogSettings(FExponentialHeightFogData& OutData
 	InscatteringLuminance = WeatherPreset ? WeatherPreset->FogInscatteringLuminance : DefaultFogInscatteringLuminance;
 }
 
-void AStylizedSkyActor::GetPreviousLightSettings(float& DensityMultiplier, FLinearColor& ColorMultiplier) const
+float AStylizedSkyActor::GetWeatherLightMultiplier() const
 {
-	DensityMultiplier = PreviousWeatherPreset ? PreviousWeatherPreset->LightMultiplier : 1.0f;
-	ColorMultiplier = PreviousWeatherPreset ? PreviousWeatherPreset->LightColorMultiplier : FLinearColor::White;
+	return FMath::Lerp(PreviousWeatherPreset ? PreviousWeatherPreset->LightMultiplier : 1.0f,
+		WeatherPreset ? WeatherPreset->LightMultiplier : 1.0f, WeatherAlpha);
 }
 
-void AStylizedSkyActor::GetCurrentLightSettings(float& DensityMultiplier, FLinearColor& ColorMultiplier) const
+FLinearColor AStylizedSkyActor::GetWeatherLightColor() const
 {
-	DensityMultiplier = WeatherPreset ? WeatherPreset->LightMultiplier : 1.0f;
-	ColorMultiplier = WeatherPreset ? WeatherPreset->LightColorMultiplier : FLinearColor::White;
+	return FMath::Lerp(PreviousWeatherPreset ? PreviousWeatherPreset->LightColorMultiplier : FLinearColor::White,
+		WeatherPreset ? WeatherPreset->LightColorMultiplier : FLinearColor::White, WeatherAlpha);
 }
 
 #if WITH_EDITOR
@@ -419,6 +569,11 @@ bool AStylizedSkyActor::GetLevelViewportCameraInfo(FVector& CameraLocation, FRot
 	bool RetVal = false;
 	CameraLocation = FVector::ZeroVector;
 	CameraRotation = FRotator::ZeroRotator;
+
+	if (!GEditor)
+	{
+		return false;
+	}
 
 	for (FLevelEditorViewportClient* LevelVC : GEditor->GetLevelViewportClients())
 	{
@@ -438,9 +593,16 @@ bool AStylizedSkyActor::GetLevelViewportCameraInfo(FVector& CameraLocation, FRot
 
 bool AStylizedSkyActor::GetEditorViewportCameraInfo(FVector& Location, FRotator& Rotation) const
 {
-	if (GetWorld()->IsGameWorld())
+	Location = FVector::ZeroVector;
+	Rotation = FRotator::ZeroRotator;
+	const UWorld* World = GetWorld();
+	if (!World)
 	{
-		if (const auto LocalController = GetWorld()->GetFirstLocalPlayerFromController())
+		return false;
+	}
+	if (World->IsGameWorld())
+	{
+		if (const auto LocalController = World->GetFirstLocalPlayerFromController())
 		{
 			if (LocalController->PlayerController && LocalController->PlayerController->PlayerCameraManager)
 			{
@@ -449,11 +611,11 @@ bool AStylizedSkyActor::GetEditorViewportCameraInfo(FVector& Location, FRotator&
 				return true;
 			}
 		}
+		return false;
 	}
 
 #if WITH_EDITOR
-	const auto CameraValid = GetLevelViewportCameraInfo(Location, Rotation);
-	return CameraValid;
+	return GetLevelViewportCameraInfo(Location, Rotation);
 #else
 	return false;
 #endif
@@ -490,36 +652,9 @@ float AStylizedSkyActor::DateTimeToSeconds(FDateTime DateTime)
 
 void AStylizedSkyActor::InsertTask(const float InRawDayTime, const FTimeTriggerTask& TriggerTask)
 {
-	if (TimeTriggerTasks.IsEmpty())
-	{
-		TimeTriggerTasks.Add(TriggerTask);
-	}
-	
-	for (int i = 0; i < TimeTriggerTasks.Num(); ++i)
-	{
-		if (TimeTriggerTasks[i].TriggerTime < InRawDayTime)
-		{
-			if (TimeTriggerTasks.IsValidIndex(i + 1))
-			{
-				if (InRawDayTime < TimeTriggerTasks[i + 1].TriggerTime)
-				{
-					// If insert time is behind, we add 1;
-					if (InRawDayTime < RawDayTime)
-					{
-						TimeTriggerIndex++;
-					}
-					
-					TimeTriggerTasks.Insert(TriggerTask, i + 1);
-					return;
-				}
-			}
-			else
-			{
-				TimeTriggerTasks.Add(TriggerTask);
-				return;
-			}
-		}
-	}
+	const int32 Index = Algo::LowerBoundBy(TimeTriggerTasks, InRawDayTime, &FTimeTriggerTask::TriggerTime);
+	TimeTriggerTasks.Insert(TriggerTask, Index);
+	TimeTriggerIndex = Algo::UpperBoundBy(TimeTriggerTasks, RawDayTime, &FTimeTriggerTask::TriggerTime);
 }
 
 FMoonPhaseData AStylizedSkyActor::GetMoonPhaseData() const
@@ -558,28 +693,34 @@ void AStylizedSkyActor::RegisterTimeTriggerEvent(const float InRawDayTime, FTime
 
 void AStylizedSkyActor::UnregisterTimeTriggerEvent(FTimeTriggerEvent TriggerEvent)
 {
-	TArray<int> EmptyIndices;
-	for (int i = 0; i < TimeTriggerTasks.Num(); ++i)
+	TimeTriggerTasks.RemoveAll([&TriggerEvent](FTimeTriggerTask& Task)
 	{
-		auto& Itr = TimeTriggerTasks[i];
-		Itr.TriggerEvents.Remove(TriggerEvent);
-		if (Itr.TriggerEvents.IsEmpty())
+		Task.TriggerEvents.Remove(TriggerEvent);
+		return Task.TriggerEvents.IsEmpty();
+	});
+	TimeTriggerIndex = Algo::UpperBoundBy(TimeTriggerTasks, RawDayTime, &FTimeTriggerTask::TriggerTime);
+}
+
+void AStylizedSkyActor::HandleIndoorAlphaChanged(float NewAlpha)
+{
+	OnIndoorAlphaChanged(NewAlpha);
+	// Honor the volume chosen by a Blueprint override for the primary component.
+	const UAudioComponent* Primary = GetAudioComponent();
+	const float Volume = Primary ? Primary->VolumeMultiplier : FMath::Clamp(1.0f - NewAlpha, 0.2f, 1.0f);
+	for (UAudioComponent* Component : AdditionalWeatherAudioComponents)
+	{
+		if (IsValid(Component))
 		{
-			EmptyIndices.Add(i);
+			Component->SetVolumeMultiplier(Volume);
 		}
 	}
-
-	for (const auto Itr : EmptyIndices)
+	for (const auto& Entry : FadingWeatherAudioComponents)
 	{
-		if (TimeTriggerTasks[Itr].TriggerTime < RawDayTime)
+		if (auto* Component = Entry.Get())
 		{
-			TimeTriggerIndex--;
+			Component->SetVolumeMultiplier(Volume);
 		}
-		
-		TimeTriggerTasks.RemoveAt(Itr, EAllowShrinking::No);
 	}
-
-	TimeTriggerTasks.Shrink();
 }
 
 void AStylizedSkyActor::OnIndoorAlphaChanged_Implementation(float NewAlpha)
@@ -597,7 +738,7 @@ float AStylizedSkyActor::GetMoonIntensity(const float& NormalizedDayTime) const
 		return MoonLightDensityCurve->GetFloatValue(NormalizedDayTime) * CurrentMoonPhase.Illumination;
 	}
 
-	return DirectionalLight_Moon->Intensity;
+	return MoonBaseline.IsSet() ? MoonBaseline->Intensity : DirectionalLight_Moon->Intensity;
 }
 
 float AStylizedSkyActor::GetSunIntensity(const float& NormalizedDayTime) const
@@ -607,7 +748,7 @@ float AStylizedSkyActor::GetSunIntensity(const float& NormalizedDayTime) const
 		return SunLightDensityCurve->GetFloatValue(NormalizedDayTime);
 	}
 	
-	return DirectionalLight_Sun->Intensity;
+	return SunBaseline.IsSet() ? SunBaseline->Intensity : DirectionalLight_Sun->Intensity;
 }
 
 #if WITH_EDITOR
@@ -622,10 +763,10 @@ void AStylizedSkyActor::TickActor(float DeltaTime, enum ELevelTick TickType, FAc
 	{
 		FEditorScriptExecutionGuard ScriptGuard;
 		EditorTick(DeltaTime);
+		UpdateWeather(DeltaTime);
 		UpdateSunMoon();
 		UpdateSkyLight();
 		UpdatePostProcess();
-		UpdateWeather(DeltaTime);
 	}
 	else
 	{

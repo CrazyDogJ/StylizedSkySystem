@@ -33,6 +33,12 @@ public:
 	FGameplayTagContainer WetnessTags;
 
 	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Wetness")
+	bool bUseWorldCloudHeight = true;
+	
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Wetness", meta=(EditCondition="bUseWorldCloudHeight"))
+	float WorldCloudHeight = 560000.0f;
+	
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category = "Wetness", meta=(EditCondition="!bUseWorldCloudHeight"))
 	float WetnessTraceDistance = 10000.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Wetness")
